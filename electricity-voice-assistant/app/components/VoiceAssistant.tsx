@@ -18,8 +18,10 @@ import ComplaintReceipt from "./ComplaintReceipt";
 import ConversationPanel, {
   type ConversationMessage,
 } from "./ConversationPanel";
+import VoiceOrb from "./VoiceOrb";
 import {
   isComplaintRegistrationSuccess,
+  mockSubmitComplaintFromTranscript,
   type ComplaintRegistration,
   type ComplaintRegistrationResponse,
 } from "../lib/complaint";
@@ -152,157 +154,6 @@ async function fetchSarvamAppConfig(): Promise<SarvamAppConfig> {
   };
 }
 
-type Particle = {
-  theta: number;
-  phi: number;
-  radius: number;
-  speed: number;
-  size: number;
-};
-
-function VoiceOrb({ state }: { state: OrbVisualState }) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const particlesRef = useRef<Particle[]>([]);
-  const frameRef = useRef<number>(0);
-  const timeRef = useRef(0);
-  const stateRef = useRef(state);
-
-  useEffect(() => {
-    stateRef.current = state;
-  }, [state]);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const size = 420;
-    canvas.width = size * dpr;
-    canvas.height = size * dpr;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    const count = 1400;
-    particlesRef.current = Array.from({ length: count }, () => ({
-      theta: Math.random() * Math.PI * 2,
-      phi: Math.acos(2 * Math.random() - 1),
-      radius: 0.72 + Math.random() * 0.28,
-      speed: 0.2 + Math.random() * 0.8,
-      size: 0.7 + Math.random() * 1.6,
-    }));
-
-    const reduceMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-
-    const draw = () => {
-      const visual = stateRef.current;
-      const speed =
-        visual === "speaking"
-          ? 1.8
-          : visual === "listening"
-            ? 1.25
-            : visual === "connecting"
-              ? 1.1
-              : visual === "error"
-                ? 0.9
-                : 0.35;
-
-      if (!reduceMotion) {
-        timeRef.current += 0.008 * speed;
-      }
-
-      const t = timeRef.current;
-      const cx = size / 2;
-      const cy = size / 2;
-      const baseR = size * 0.34;
-
-      ctx.clearRect(0, 0, size, size);
-
-      const glow =
-        visual === "speaking"
-          ? 0.28
-          : visual === "listening"
-            ? 0.22
-            : visual === "connecting"
-              ? 0.18
-              : visual === "error"
-                ? 0.2
-                : 0.12;
-
-      const glowColor =
-        visual === "error"
-          ? `rgba(248, 113, 113, ${glow})`
-          : `rgba(56, 189, 248, ${glow})`;
-
-      const gradient = ctx.createRadialGradient(cx, cy, 10, cx, cy, baseR * 1.6);
-      gradient.addColorStop(0, glowColor);
-      gradient.addColorStop(1, "rgba(2, 6, 23, 0)");
-      ctx.fillStyle = gradient;
-      ctx.beginPath();
-      ctx.arc(cx, cy, baseR * 1.55, 0, Math.PI * 2);
-      ctx.fill();
-
-      const gather =
-        visual === "connecting" ? 0.55 + Math.sin(t * 3) * 0.08 : 1;
-      const pulse =
-        visual === "listening" || visual === "speaking"
-          ? 1 + Math.sin(t * (visual === "speaking" ? 6 : 4)) * 0.045
-          : 1 + Math.sin(t * 1.4) * 0.015;
-
-      for (const p of particlesRef.current) {
-        const swirl = t * p.speed * (visual === "speaking" ? 1.4 : 1);
-        const theta = p.theta + swirl * 0.35;
-        const phi =
-          p.phi +
-          Math.sin(swirl + p.theta) *
-            (visual === "listening" || visual === "speaking" ? 0.12 : 0.05);
-
-        const r = baseR * p.radius * gather * pulse;
-        const x = cx + r * Math.sin(phi) * Math.cos(theta);
-        const y = cy + r * Math.sin(phi) * Math.sin(theta);
-        const z = Math.cos(phi);
-        const depth = (z + 1) / 2;
-        const alpha = 0.15 + depth * 0.85;
-
-        let color: string;
-        if (visual === "error") {
-          const hot = Math.floor(160 + depth * 80);
-          color = `rgba(${hot}, ${90 + depth * 40}, ${90 + depth * 30}, ${alpha})`;
-        } else if (visual === "speaking") {
-          color = `rgba(${120 + depth * 110}, ${210 + depth * 40}, 255, ${alpha})`;
-        } else {
-          color = `rgba(${40 + depth * 100}, ${160 + depth * 70}, ${220 + depth * 35}, ${alpha})`;
-        }
-
-        ctx.fillStyle = color;
-        ctx.beginPath();
-        ctx.arc(x, y, p.size * (0.55 + depth * 0.9), 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      frameRef.current = requestAnimationFrame(draw);
-    };
-
-    frameRef.current = requestAnimationFrame(draw);
-
-    return () => {
-      cancelAnimationFrame(frameRef.current);
-    };
-  }, []);
-
-  return (
-    <canvas
-      ref={canvasRef}
-      className="h-[min(68vw,280px)] w-[min(68vw,280px)] sm:h-[320px] sm:w-[320px] md:h-[360px] md:w-[360px]"
-      role="img"
-      aria-label={`Voice assistant orb, ${state}`}
-    />
-  );
-}
-
 const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
   function VoiceAssistant(
     { languageLabel = "English" },
@@ -312,11 +163,32 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isStarting, setIsStarting] = useState(false);
+  const [isRegistering, setIsRegistering] = useState(false);
   const [conversationOpen, setConversationOpen] = useState(false);
+  const [voiceLevel, setVoiceLevel] = useState(0);
   const [complaintRegistration, setComplaintRegistration] =
     useState<ComplaintRegistration | null>(null);
 
   const agentRef = useRef<ConversationAgent | null>(null);
+  const sessionMessagesRef = useRef<ConversationMessage[]>([]);
+  const registeringRef = useRef(false);
+  const hadActiveSessionRef = useRef(false);
+  const voiceLevelRef = useRef(0);
+
+  const pushVoiceLevel = useCallback((rms: number, peak: number) => {
+    const next = Math.min(1, Math.max(0, rms * 1.8 + peak * 0.35));
+    // Keep the higher of mic / playback energy so the orb reacts either way.
+    voiceLevelRef.current = Math.max(voiceLevelRef.current * 0.85, next);
+    setVoiceLevel(voiceLevelRef.current);
+  }, []);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      voiceLevelRef.current *= 0.88;
+      setVoiceLevel(voiceLevelRef.current);
+    }, 50);
+    return () => window.clearInterval(id);
+  }, []);
 
   const cleanupAgent = useCallback(async () => {
     const agent = agentRef.current;
@@ -355,6 +227,7 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
 
       await cleanupAgent();
       setIsStarting(false);
+      setIsRegistering(false);
       setAgentState(AgentState.IDLE);
       setErrorMessage(null);
       setComplaintRegistration(response.complaint);
@@ -371,17 +244,51 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
     [applyComplaintRegistrationResponse],
   );
 
+  const registerComplaintAfterCall = useCallback(async () => {
+    if (registeringRef.current || complaintRegistration) return;
+
+    const sessionMessages = sessionMessagesRef.current;
+    // No transcript for this call — stay on the voice screen.
+    if (sessionMessages.length === 0) {
+      setIsStarting(false);
+      setAgentState(AgentState.IDLE);
+      return;
+    }
+
+    registeringRef.current = true;
+    setIsRegistering(true);
+    setErrorMessage(null);
+    setIsStarting(false);
+    setAgentState(AgentState.IDLE);
+
+    try {
+      const response = await mockSubmitComplaintFromTranscript(sessionMessages);
+      const ok = await applyComplaintRegistrationResponse(response);
+      if (!ok) {
+        setIsRegistering(false);
+      }
+    } catch {
+      setIsRegistering(false);
+      setErrorMessage("Complaint registration failed. Please try again.");
+    } finally {
+      registeringRef.current = false;
+    }
+  }, [applyComplaintRegistrationResponse, complaintRegistration]);
+
   const endCall = useCallback(async () => {
     setIsStarting(false);
+    voiceLevelRef.current = 0;
+    setVoiceLevel(0);
     await cleanupAgent();
-    setAgentState(AgentState.IDLE);
-    // Intentionally keep transcript messages after the call ends.
-  }, [cleanupAgent]);
+    // Keep full transcript; register from this session's messages.
+    await registerComplaintAfterCall();
+  }, [cleanupAgent, registerComplaintAfterCall]);
 
   const startCall = useCallback(async () => {
     if (
       complaintRegistration ||
       isStarting ||
+      isRegistering ||
       isActiveState(agentState) ||
       agentRef.current
     ) {
@@ -390,12 +297,18 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
 
     setIsStarting(true);
     setErrorMessage(null);
-    // Do not clear transcript — conversation stays available across sessions.
+    sessionMessagesRef.current = [];
+    hadActiveSessionRef.current = true;
+    // Do not clear prior transcript history — conversation stays available.
     setAgentState(AgentState.CONNECTING);
 
     try {
       const config = await fetchSarvamAppConfig();
-      const audioInterface = new BrowserAudioInterface(SAMPLE_RATE);
+      const audioInterface = new BrowserAudioInterface(SAMPLE_RATE, {
+        outputLevelCallback: (level) => {
+          pushVoiceLevel(level.rms, level.peak);
+        },
+      });
       const sessionId =
         typeof crypto !== "undefined" && "randomUUID" in crypto
           ? crypto.randomUUID()
@@ -415,6 +328,9 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
           output_sample_rate: SAMPLE_RATE,
         },
         audioInterface,
+        audioLevelCallback: (level) => {
+          pushVoiceLevel(level.rms, level.peak);
+        },
         stateCallback: (newState) => {
           setAgentState(newState);
         },
@@ -422,21 +338,21 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
           const role: ConversationMessage["role"] =
             String(msg.role).toLowerCase() === "user" ? "user" : "agent";
 
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `${Date.now()}-${prev.length}`,
-              role,
-              content: msg.content,
-              timestamp: new Date().toISOString(),
-            },
-          ]);
+          const entry: ConversationMessage = {
+            id: `${Date.now()}-${sessionMessagesRef.current.length}`,
+            role,
+            content: msg.content,
+            timestamp: new Date().toISOString(),
+          };
+
+          sessionMessagesRef.current = [...sessionMessagesRef.current, entry];
+          setMessages((prev) => [...prev, entry]);
         },
         endCallback: async () => {
           agentRef.current = null;
           setIsStarting(false);
-          setAgentState(AgentState.IDLE);
-          // Transcript messages are preserved after disconnect.
+          // Transcript preserved; mock-register when the remote session ends.
+          await registerComplaintAfterCall();
         },
       });
 
@@ -456,7 +372,15 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
     } finally {
       setIsStarting(false);
     }
-  }, [agentState, cleanupAgent, complaintRegistration, isStarting]);
+  }, [
+    agentState,
+    cleanupAgent,
+    complaintRegistration,
+    isRegistering,
+    isStarting,
+    pushVoiceLevel,
+    registerComplaintAfterCall,
+  ]);
 
   const busy = isStarting || isActiveState(agentState);
   const orbState = toOrbState(agentState, isStarting);
@@ -483,17 +407,20 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
       ? "Tap the mic to try again"
       : "Tap the microphone to get started";
 
+  const dismissComplaintSuccess = () => {
+    setComplaintRegistration(null);
+    setErrorMessage(null);
+    setAgentState(AgentState.IDLE);
+  };
+
   if (experienceState === "COMPLAINT_SUCCESS" && complaintRegistration) {
     return (
       <>
         <ComplaintReceipt
           complaint={complaintRegistration}
           onViewConversation={() => setConversationOpen(true)}
-          onBackToAssistant={() => {
-            setComplaintRegistration(null);
-            setErrorMessage(null);
-            setAgentState(AgentState.IDLE);
-          }}
+          onStartNewConversation={dismissComplaintSuccess}
+          onClose={dismissComplaintSuccess}
         />
         <ConversationPanel
           open={conversationOpen}
@@ -530,7 +457,7 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
             }
           >
             <span className="pointer-events-none absolute inset-[8%] rounded-full border border-cyan-400/15 shadow-[0_0_60px_rgba(34,211,238,0.18)]" />
-            <VoiceOrb state={orbState} />
+            <VoiceOrb state={orbState} audioLevel={voiceLevel} />
           </button>
         </div>
       </div>
