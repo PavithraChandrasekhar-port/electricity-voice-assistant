@@ -18,7 +18,7 @@ import ComplaintReceipt from "./ComplaintReceipt";
 import ConversationPanel, {
   type ConversationMessage,
 } from "./ConversationPanel";
-import VoiceOrb from "./VoiceOrb";
+import VoiceOrb, { type OrbVisualState } from "./VoiceOrb";
 import {
   isComplaintRegistrationSuccess,
   mockSubmitComplaintFromTranscript,
@@ -31,8 +31,6 @@ type SarvamAppConfig = {
   workspace_id: string;
   app_id: string;
 };
-
-type OrbVisualState = "idle" | "connecting" | "listening" | "speaking" | "error";
 
 /**
  * App experience states. Voice connection states stay on AgentState;
@@ -165,7 +163,6 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
   const [isStarting, setIsStarting] = useState(false);
   const [isRegistering, setIsRegistering] = useState(false);
   const [conversationOpen, setConversationOpen] = useState(false);
-  const [voiceLevel, setVoiceLevel] = useState(0);
   const [complaintRegistration, setComplaintRegistration] =
     useState<ComplaintRegistration | null>(null);
 
@@ -174,21 +171,6 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
   const registeringRef = useRef(false);
   const hadActiveSessionRef = useRef(false);
   const voiceLevelRef = useRef(0);
-
-  const pushVoiceLevel = useCallback((rms: number, peak: number) => {
-    const next = Math.min(1, Math.max(0, rms * 1.8 + peak * 0.35));
-    // Keep the higher of mic / playback energy so the orb reacts either way.
-    voiceLevelRef.current = Math.max(voiceLevelRef.current * 0.85, next);
-    setVoiceLevel(voiceLevelRef.current);
-  }, []);
-
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      voiceLevelRef.current *= 0.88;
-      setVoiceLevel(voiceLevelRef.current);
-    }, 50);
-    return () => window.clearInterval(id);
-  }, []);
 
   const cleanupAgent = useCallback(async () => {
     const agent = agentRef.current;
@@ -278,7 +260,6 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
   const endCall = useCallback(async () => {
     setIsStarting(false);
     voiceLevelRef.current = 0;
-    setVoiceLevel(0);
     await cleanupAgent();
     // Keep full transcript; register from this session's messages.
     await registerComplaintAfterCall();
@@ -299,16 +280,13 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
     setErrorMessage(null);
     sessionMessagesRef.current = [];
     hadActiveSessionRef.current = true;
+    voiceLevelRef.current = 0;
     // Do not clear prior transcript history — conversation stays available.
     setAgentState(AgentState.CONNECTING);
 
     try {
       const config = await fetchSarvamAppConfig();
-      const audioInterface = new BrowserAudioInterface(SAMPLE_RATE, {
-        outputLevelCallback: (level) => {
-          pushVoiceLevel(level.rms, level.peak);
-        },
-      });
+      const audioInterface = new BrowserAudioInterface(SAMPLE_RATE);
       const sessionId =
         typeof crypto !== "undefined" && "randomUUID" in crypto
           ? crypto.randomUUID()
@@ -328,11 +306,15 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
           output_sample_rate: SAMPLE_RATE,
         },
         audioInterface,
-        audioLevelCallback: (level) => {
-          pushVoiceLevel(level.rms, level.peak);
-        },
         stateCallback: (newState) => {
           setAgentState(newState);
+        },
+        audioLevelCallback: (level) => {
+          // Prefer peak for snappy reaction; blend with RMS for body.
+          voiceLevelRef.current = Math.min(
+            1,
+            Math.max(0, level.peak * 0.85 + level.rms * 0.45),
+          );
         },
         transcriptCallback: async (msg) => {
           const role: ConversationMessage["role"] =
@@ -351,6 +333,7 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
         endCallback: async () => {
           agentRef.current = null;
           setIsStarting(false);
+          voiceLevelRef.current = 0;
           // Transcript preserved; mock-register when the remote session ends.
           await registerComplaintAfterCall();
         },
@@ -378,7 +361,6 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
     complaintRegistration,
     isRegistering,
     isStarting,
-    pushVoiceLevel,
     registerComplaintAfterCall,
   ]);
 
@@ -457,7 +439,7 @@ const VoiceAssistant = forwardRef<VoiceAssistantHandle, VoiceAssistantProps>(
             }
           >
             <span className="pointer-events-none absolute inset-[8%] rounded-full border border-cyan-400/15 shadow-[0_0_60px_rgba(34,211,238,0.18)]" />
-            <VoiceOrb state={orbState} audioLevel={voiceLevel} />
+            <VoiceOrb state={orbState} voiceLevelRef={voiceLevelRef} />
           </button>
         </div>
       </div>

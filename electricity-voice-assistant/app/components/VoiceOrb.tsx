@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type MutableRefObject } from "react";
 
-export type VoiceOrbState =
+export type OrbVisualState =
   | "idle"
   | "connecting"
   | "listening"
@@ -10,29 +10,33 @@ export type VoiceOrbState =
   | "error";
 
 type VoiceOrbProps = {
-  state: VoiceOrbState;
-  /** Normalized 0..1 voice energy from mic / playback */
-  audioLevel?: number;
+  state: OrbVisualState;
+  /** Live voice energy 0..1 — read each frame from Sarvam audioLevelCallback */
+  voiceLevelRef?: MutableRefObject<number>;
 };
 
-const VERT = `#version 300 es
-in vec2 a_pos;
-out vec2 v_uv;
-void main() {
-  v_uv = a_pos * 0.5 + 0.5;
-  gl_Position = vec4(a_pos, 0.0, 1.0);
-}`;
+const STATE_CODE: Record<OrbVisualState, number> = {
+  idle: 0,
+  connecting: 1,
+  listening: 2,
+  speaking: 3,
+  error: 4,
+};
 
-const FRAG = `#version 300 es
+const VERT = `
+attribute vec2 a_position;
+void main() {
+  gl_Position = vec4(a_position, 0.0, 1.0);
+}
+`;
+
+const FRAG = `
 precision highp float;
 
-in vec2 v_uv;
-out vec4 outColor;
-
+uniform vec2 u_resolution;
 uniform float u_time;
-uniform float u_audio;
-uniform float u_mode; // 0 idle, 1 connecting, 2 listening, 3 speaking, 4 error
-uniform vec2 u_res;
+uniform float u_level;
+uniform float u_state;
 
 float hash(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
@@ -61,251 +65,141 @@ float fbm(vec2 p) {
 }
 
 void main() {
-  vec2 uv = (v_uv - 0.5) * 2.0;
-  uv.x *= u_res.x / max(u_res.y, 1.0);
+  vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) / min(u_resolution.x, u_resolution.y);
+  float t = u_time;
+  float level = clamp(u_level, 0.0, 1.0);
 
-  float audio = clamp(u_audio, 0.0, 1.0);
-  float breath = 0.015 + 0.04 * sin(u_time * 1.4);
-  float pulse =
-    u_mode < 0.5 ? breath :
-    u_mode < 1.5 ? 0.04 + 0.05 * sin(u_time * 3.2) :
-    u_mode < 2.5 ? 0.03 + 0.12 * audio + 0.04 * sin(u_time * 5.0) :
-    u_mode < 3.5 ? 0.05 + 0.22 * audio + 0.05 * sin(u_time * 7.5) :
-                   0.04 + 0.06 * sin(u_time * 4.0);
+  float breath = 0.015 * sin(t * 1.3);
+  float pulse = breath + level * (0.08 + 0.12 * sin(t * 10.0 + level * 6.0));
+  float radius = 0.34 + pulse;
 
-  float radius = 0.62 + pulse;
-  float dist = length(uv);
+  vec2 p = uv;
+  float ang = atan(p.y, p.x);
+  float swirl = t * (0.15 + level * 1.4);
+  if (u_state > 2.5) swirl *= 1.35;
+  if (u_state > 1.5 && u_state < 2.5) swirl *= 1.15;
 
-  // Domain-warped filaments for a particle / energy look
-  float warpSpeed =
-    u_mode < 0.5 ? 0.15 :
-    u_mode < 1.5 ? 0.35 :
-    u_mode < 2.5 ? 0.55 + audio * 0.8 :
-    u_mode < 3.5 ? 0.9 + audio * 1.4 :
-                   0.5;
+  float n = fbm(vec2(ang * 1.8 + swirl, length(p) * 3.2 - t * (0.4 + level * 2.2)));
+  float warp = (n - 0.5) * (0.045 + level * 0.12);
+  float dist = length(p) + warp;
 
-  vec2 p = uv * (1.35 - audio * 0.25);
-  float n1 = fbm(p * 2.2 + vec2(u_time * warpSpeed, -u_time * 0.2));
-  float n2 = fbm(p * 3.4 - vec2(u_time * 0.25, u_time * warpSpeed * 0.7));
-  float field = fbm(p * 2.8 + vec2(n1, n2) * (0.85 + audio * 0.7));
-
-  float shell = smoothstep(radius + 0.08, radius - 0.02, dist);
-  float core = smoothstep(radius * 0.55, 0.0, dist);
+  float shell = smoothstep(radius + 0.045, radius - 0.01, dist);
+  float core = smoothstep(radius * 0.72, 0.0, dist);
   float rim = smoothstep(radius + 0.02, radius - 0.01, dist)
-            * (1.0 - smoothstep(radius - 0.08, radius - 0.22, dist));
+            * smoothstep(radius - 0.08, radius - 0.01, dist);
 
-  float particles = pow(field, 2.2) * shell;
-  particles += pow(max(field - 0.45, 0.0), 3.0) * shell * (1.2 + audio);
-
-  // Speckle layer
-  float speck = step(0.82 - audio * 0.15, hash(floor(uv * 90.0 + u_time * 2.0)));
-  particles += speck * shell * 0.35 * (0.4 + audio);
-
-  vec3 cyan = vec3(0.2, 0.85, 1.0);
-  vec3 blue = vec3(0.15, 0.4, 0.95);
-  vec3 white = vec3(0.85, 0.95, 1.0);
-  vec3 err = vec3(0.95, 0.35, 0.35);
-
-  vec3 baseCol = mix(blue, cyan, field);
-  if (u_mode > 3.5) baseCol = mix(err, vec3(1.0, 0.55, 0.45), field);
-  if (u_mode > 2.5 && u_mode < 3.5) baseCol = mix(baseCol, white, 0.25 + audio * 0.35);
-
-  float alpha = clamp(particles * 1.35 + rim * 0.55 + core * 0.12, 0.0, 1.0);
-  alpha *= smoothstep(1.15, 0.55, dist);
-
-  // Soft outer glow
-  float glow = exp(-dist * dist * (2.8 - audio * 1.2)) * (0.22 + audio * 0.35);
-  if (u_mode > 3.5) glow *= 0.9;
-  vec3 col = baseCol * (0.55 + particles * 1.4) + white * rim * (0.35 + audio * 0.4);
-  col += baseCol * glow;
-
-  // Soft vignette circle crop
-  float crop = smoothstep(1.05, 0.92, dist);
-  outColor = vec4(col, alpha * crop + glow * crop * 0.65);
-}`;
-
-const VERT_WEBGL1 = `
-attribute vec2 a_pos;
-varying vec2 v_uv;
-void main() {
-  v_uv = a_pos * 0.5 + 0.5;
-  gl_Position = vec4(a_pos, 0.0, 1.0);
-}`;
-
-const FRAG_WEBGL1 = `
-precision highp float;
-varying vec2 v_uv;
-uniform float u_time;
-uniform float u_audio;
-uniform float u_mode;
-uniform vec2 u_res;
-
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-}
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  float a = hash(i);
-  float b = hash(i + vec2(1.0, 0.0));
-  float c = hash(i + vec2(0.0, 1.0));
-  float d = hash(i + vec2(1.0, 1.0));
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  return mix(a, b, u.x) + (c - a) * u.y * (1.0 - u.x) + (d - b) * u.x * u.y;
-}
-float fbm(vec2 p) {
-  float v = 0.0;
-  float a = 0.5;
-  for (int i = 0; i < 5; i++) {
-    v += a * noise(p);
-    p *= 2.05;
-    a *= 0.5;
+  // Particle-like stipple field inside the sphere
+  float dots = 0.0;
+  for (float i = 0.0; i < 4.0; i++) {
+    float scale = 18.0 + i * 11.0 + level * 10.0;
+    vec2 gp = p * scale + vec2(swirl * (0.4 + i * 0.2), -t * (0.2 + i * 0.15));
+    vec2 cell = fract(gp) - 0.5;
+    float id = hash(floor(gp));
+    float d = length(cell);
+    float spark = smoothstep(0.22, 0.02, d) * step(0.55 - level * 0.25, id);
+    dots += spark * (0.35 + 0.65 * id);
   }
-  return v;
-}
-void main() {
-  vec2 uv = (v_uv - 0.5) * 2.0;
-  uv.x *= u_res.x / max(u_res.y, 1.0);
-  float audio = clamp(u_audio, 0.0, 1.0);
-  float breath = 0.015 + 0.04 * sin(u_time * 1.4);
-  float pulse =
-    u_mode < 0.5 ? breath :
-    u_mode < 1.5 ? 0.04 + 0.05 * sin(u_time * 3.2) :
-    u_mode < 2.5 ? 0.03 + 0.12 * audio + 0.04 * sin(u_time * 5.0) :
-    u_mode < 3.5 ? 0.05 + 0.22 * audio + 0.05 * sin(u_time * 7.5) :
-                   0.04 + 0.06 * sin(u_time * 4.0);
-  float radius = 0.62 + pulse;
-  float dist = length(uv);
-  float warpSpeed =
-    u_mode < 0.5 ? 0.15 :
-    u_mode < 1.5 ? 0.35 :
-    u_mode < 2.5 ? 0.55 + audio * 0.8 :
-    u_mode < 3.5 ? 0.9 + audio * 1.4 :
-                   0.5;
-  vec2 p = uv * (1.35 - audio * 0.25);
-  float n1 = fbm(p * 2.2 + vec2(u_time * warpSpeed, -u_time * 0.2));
-  float n2 = fbm(p * 3.4 - vec2(u_time * 0.25, u_time * warpSpeed * 0.7));
-  float field = fbm(p * 2.8 + vec2(n1, n2) * (0.85 + audio * 0.7));
-  float shell = smoothstep(radius + 0.08, radius - 0.02, dist);
-  float core = smoothstep(radius * 0.55, 0.0, dist);
-  float rim = smoothstep(radius + 0.02, radius - 0.01, dist)
-            * (1.0 - smoothstep(radius - 0.08, radius - 0.22, dist));
-  float particles = pow(field, 2.2) * shell;
-  particles += pow(max(field - 0.45, 0.0), 3.0) * shell * (1.2 + audio);
-  float speck = step(0.82 - audio * 0.15, hash(floor(uv * 90.0 + u_time * 2.0)));
-  particles += speck * shell * 0.35 * (0.4 + audio);
-  vec3 cyan = vec3(0.2, 0.85, 1.0);
-  vec3 blue = vec3(0.15, 0.4, 0.95);
-  vec3 white = vec3(0.85, 0.95, 1.0);
-  vec3 err = vec3(0.95, 0.35, 0.35);
-  vec3 baseCol = mix(blue, cyan, field);
-  if (u_mode > 3.5) baseCol = mix(err, vec3(1.0, 0.55, 0.45), field);
-  if (u_mode > 2.5 && u_mode < 3.5) baseCol = mix(baseCol, white, 0.25 + audio * 0.35);
-  float alpha = clamp(particles * 1.35 + rim * 0.55 + core * 0.12, 0.0, 1.0);
-  alpha *= smoothstep(1.15, 0.55, dist);
-  float glow = exp(-dist * dist * (2.8 - audio * 1.2)) * (0.22 + audio * 0.35);
-  vec3 col = baseCol * (0.55 + particles * 1.4) + white * rim * (0.35 + audio * 0.4);
-  col += baseCol * glow;
-  float crop = smoothstep(1.05, 0.92, dist);
-  gl_FragColor = vec4(col, alpha * crop + glow * crop * 0.65);
-}`;
+  dots *= shell;
 
-function modeFromState(state: VoiceOrbState): number {
-  switch (state) {
-    case "connecting":
-      return 1;
-    case "listening":
-      return 2;
-    case "speaking":
-      return 3;
-    case "error":
-      return 4;
-    default:
-      return 0;
+  vec3 cyan = vec3(0.15, 0.78, 0.95);
+  vec3 blue = vec3(0.18, 0.42, 0.98);
+  vec3 white = vec3(0.85, 0.97, 1.0);
+  vec3 err = vec3(0.95, 0.35, 0.38);
+
+  vec3 base = mix(blue, cyan, n);
+  if (u_state > 3.5) {
+    base = mix(err, vec3(1.0, 0.55, 0.45), n);
+  } else if (u_state > 2.5) {
+    base = mix(cyan, white, 0.35 + level * 0.45);
   }
-}
 
-function compile(
-  gl: WebGLRenderingContext | WebGL2RenderingContext,
+  float glow = exp(-3.2 * max(dist - radius * 0.2, 0.0)) * (0.35 + level * 0.55);
+  float haze = exp(-1.4 * max(dist - radius, 0.0)) * (0.18 + level * 0.25);
+
+  vec3 col = base * (0.25 + core * 0.55);
+  col += cyan * dots * (0.55 + level * 0.9);
+  col += white * rim * (0.45 + level * 0.7);
+  col += base * glow;
+  col += cyan * haze;
+
+  // Soft circular alpha mask
+  float alpha = clamp(shell * 0.95 + glow * 0.65 + haze * 0.4 + dots * 0.35, 0.0, 1.0);
+  alpha *= smoothstep(0.62, 0.38, length(uv));
+
+  gl_FragColor = vec4(col, alpha);
+}
+`;
+
+function createShader(
+  gl: WebGLRenderingContext,
   type: number,
   source: string,
-) {
+): WebGLShader | null {
   const shader = gl.createShader(type);
   if (!shader) return null;
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(shader));
     gl.deleteShader(shader);
     return null;
   }
   return shader;
 }
 
-export default function VoiceOrb({ state, audioLevel = 0 }: VoiceOrbProps) {
+export default function VoiceOrb({ state, voiceLevelRef }: VoiceOrbProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef(state);
-  const audioRef = useRef(audioLevel);
-  const smoothAudioRef = useRef(0);
+  const smoothLevelRef = useRef(0);
+  const externalLevelRef = useRef(voiceLevelRef);
+  externalLevelRef.current = voiceLevelRef;
 
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
 
   useEffect(() => {
-    audioRef.current = audioLevel;
-  }, [audioLevel]);
-
-  useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const gl2 = canvas.getContext("webgl2", {
+    const gl = canvas.getContext("webgl", {
       alpha: true,
       antialias: true,
-      premultipliedAlpha: false,
+      premultipliedAlpha: true,
     });
-    const gl1 = !gl2
-      ? canvas.getContext("webgl", {
-          alpha: true,
-          antialias: true,
-          premultipliedAlpha: false,
-        })
-      : null;
-    const gl = gl2 ?? gl1;
     if (!gl) return;
 
-    const isWebGL2 = Boolean(gl2);
-    const vertSrc = isWebGL2 ? VERT : VERT_WEBGL1;
-    const fragSrc = isWebGL2 ? FRAG : FRAG_WEBGL1;
-
-    const vs = compile(gl, gl.VERTEX_SHADER, vertSrc);
-    const fs = compile(gl, gl.FRAGMENT_SHADER, fragSrc);
-    if (!vs || !fs) return;
+    const vert = createShader(gl, gl.VERTEX_SHADER, VERT);
+    const frag = createShader(gl, gl.FRAGMENT_SHADER, FRAG);
+    if (!vert || !frag) return;
 
     const program = gl.createProgram();
     if (!program) return;
-    gl.attachShader(program, vs);
-    gl.attachShader(program, fs);
+    gl.attachShader(program, vert);
+    gl.attachShader(program, frag);
     gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      console.error(gl.getProgramInfoLog(program));
+      return;
+    }
     gl.useProgram(program);
 
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
     gl.bufferData(
       gl.ARRAY_BUFFER,
       new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]),
       gl.STATIC_DRAW,
     );
 
-    const loc = gl.getAttribLocation(program, "a_pos");
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    const posLoc = gl.getAttribLocation(program, "a_position");
+    gl.enableVertexAttribArray(posLoc);
+    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
 
+    const uResolution = gl.getUniformLocation(program, "u_resolution");
     const uTime = gl.getUniformLocation(program, "u_time");
-    const uAudio = gl.getUniformLocation(program, "u_audio");
-    const uMode = gl.getUniformLocation(program, "u_mode");
-    const uRes = gl.getUniformLocation(program, "u_res");
+    const uLevel = gl.getUniformLocation(program, "u_level");
+    const uState = gl.getUniformLocation(program, "u_state");
 
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -315,45 +209,45 @@ export default function VoiceOrb({ state, audioLevel = 0 }: VoiceOrbProps) {
     ).matches;
 
     let frame = 0;
-    const start = performance.now();
+    let start = performance.now();
 
     const resize = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const css = canvas.getBoundingClientRect();
-      const w = Math.max(1, Math.floor(css.width * dpr));
-      const h = Math.max(1, Math.floor(css.height * dpr));
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
-      }
+      const css = canvas.clientWidth || 320;
+      canvas.width = Math.floor(css * dpr);
+      canvas.height = Math.floor(css * dpr);
       gl.viewport(0, 0, canvas.width, canvas.height);
     };
 
+    resize();
+    const ro = new ResizeObserver(resize);
+    ro.observe(canvas);
+
     const draw = (now: number) => {
-      resize();
+      const visual = stateRef.current;
+      const raw = externalLevelRef.current?.current ?? 0;
+      const target = Math.min(1, Math.max(0, raw));
+      // Fast attack, slower release so the orb breathes with speech.
+      const ease = target > smoothLevelRef.current ? 0.35 : 0.08;
+      smoothLevelRef.current += (target - smoothLevelRef.current) * ease;
 
-      const target = Math.min(1, Math.max(0, audioRef.current));
-      // Smooth attack / release so the orb breathes with voice instead of jittering.
-      const follow = target > smoothAudioRef.current ? 0.35 : 0.12;
-      smoothAudioRef.current += (target - smoothAudioRef.current) * follow;
+      // Ambient motion when active but quiet.
+      let ambient = 0;
+      if (visual === "listening") ambient = 0.12;
+      else if (visual === "speaking") ambient = 0.18;
+      else if (visual === "connecting") ambient = 0.1 + 0.05 * Math.sin(now * 0.006);
+      else if (visual === "error") ambient = 0.08;
+      else ambient = 0.03;
 
-      // Idle / connecting still get a tiny synthetic shimmer when quiet.
-      const mode = modeFromState(stateRef.current);
-      let level = smoothAudioRef.current;
-      if (level < 0.04) {
-        if (mode === 2) level = 0.08 + 0.04 * Math.sin(now * 0.008);
-        else if (mode === 3) level = 0.12 + 0.06 * Math.sin(now * 0.01);
-        else if (mode === 1) level = 0.06 + 0.03 * Math.sin(now * 0.006);
-      }
-
-      const t = reduceMotion ? 0 : (now - start) / 1000;
+      const level = Math.max(smoothLevelRef.current, ambient);
+      const time = reduceMotion ? 0 : (now - start) * 0.001;
 
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
-      gl.uniform1f(uTime, t);
-      gl.uniform1f(uAudio, level);
-      gl.uniform1f(uMode, mode);
-      gl.uniform2f(uRes, canvas.width, canvas.height);
+      gl.uniform2f(uResolution, canvas.width, canvas.height);
+      gl.uniform1f(uTime, time);
+      gl.uniform1f(uLevel, level);
+      gl.uniform1f(uState, STATE_CODE[visual]);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       frame = requestAnimationFrame(draw);
@@ -363,10 +257,11 @@ export default function VoiceOrb({ state, audioLevel = 0 }: VoiceOrbProps) {
 
     return () => {
       cancelAnimationFrame(frame);
-      gl.deleteBuffer(buf);
+      ro.disconnect();
       gl.deleteProgram(program);
-      gl.deleteShader(vs);
-      gl.deleteShader(fs);
+      gl.deleteShader(vert);
+      gl.deleteShader(frag);
+      gl.deleteBuffer(buffer);
     };
   }, []);
 

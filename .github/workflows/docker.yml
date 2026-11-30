@@ -1,0 +1,121 @@
+# Build (and on push to main, publish) the Next.js app image.
+# App path: electricity-voice-assistant/
+#
+# Secrets (SARVAM_*) must NOT be passed as Docker build-args.
+# Inject them only when running the container, e.g.:
+#
+#   docker run --rm -p 3000:3000 \
+#     -e SARVAM_API_KEY \
+#     -e SARVAM_ORG_ID \
+#     -e SARVAM_WORKSPACE_ID \
+#     -e SARVAM_APP_ID \
+#     -e NEXT_PUBLIC_DEMO_MODE=false \
+#     ghcr.io/<owner>/electricity-voice-assistant:latest
+#
+# GitHub Actions builds/pushes the image; it does not host the app.
+# You still need a container registry (GHCR here) and a runtime host
+# (VM, Fly.io, Railway, ECS, Cloud Run, etc.) that can run the image
+# with the four Sarvam secrets as runtime environment variables.
+
+name: Docker
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "electricity-voice-assistant/**"
+      - ".github/workflows/docker.yml"
+  pull_request:
+    paths:
+      - "electricity-voice-assistant/**"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APP_CONTEXT: electricity-voice-assistant
+  # Public build flag only — not a secret. Client bundle needs live mode off demo.
+  DEMO_MODE_BUILD_ARG: "false"
+
+jobs:
+  build:
+    name: Build image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.meta.outputs.tags }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/electricity-voice-assistant
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-
+            type=ref,event=branch
+            type=ref,event=pr
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.APP_CONTEXT }}
+          file: ${{ env.APP_CONTEXT }}/Dockerfile
+          # Do not pass SARVAM_* here — runtime only.
+          build-args: |
+            NEXT_PUBLIC_DEMO_MODE=${{ env.DEMO_MODE_BUILD_ARG }}
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test homepage (no Sarvam secrets)
+        run: |
+          set -euo pipefail
+          IMAGE="$(echo '${{ steps.meta.outputs.tags }}' | head -n1)"
+          echo "Using image tag for smoke test (name only)."
+
+          # Homepage must load without API credentials.
+          docker run -d --name eva-smoke -p 3000:3000 \
+            -e HOSTNAME=0.0.0.0 \
+            -e PORT=3000 \
+            -e NODE_ENV=production \
+            "$IMAGE"
+
+          cleanup() {
+            docker rm -f eva-smoke >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:3000/" >/dev/null; then
+              echo "Smoke test OK: home page responded."
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "Smoke test failed: app did not become ready."
+          exit 1
